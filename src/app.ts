@@ -3,11 +3,16 @@ import cors from "cors";
 import { MongoClient } from "mongodb";
 import fileUpload from "express-fileupload";
 import { cert, initializeApp, ServiceAccount } from "firebase-admin/app";
-// import serviceAccount from "../service-account.json";
 import config from "./app/config";
-import auth from "./app/middlewares/auth";
+import auth, { initAuth } from "./app/middlewares/auth";
 import useMongoId from "./app/utils/useMongoId";
 import catchAsync from "./app/utils/catchAsync";
+import AppError from "./app/utils/AppError";
+import {
+  optionalString,
+  requireString,
+  sanitizeBody,
+} from "./app/utils/validators";
 
 const app = express();
 
@@ -28,8 +33,6 @@ app.use(fileUpload());
 // mongo client
 const client = new MongoClient(config.uri);
 
-// verify user with id token
-
 async function run() {
   try {
     await client.connect();
@@ -41,23 +44,39 @@ async function run() {
     const jobApplicationsCollection = database.collection("jobApplications");
     const messagesCollection = database.collection("messages");
 
+    initAuth(usersCollection);
+
     // user routes
     // get saved user
     app.get(
       "/users/:email",
+      auth(),
       catchAsync(async (req, res) => {
-        const email = req.params.email;
+        const email = requireString(req.params.email, "email");
+        if (req.user.email !== email && req.user.role !== "admin") {
+          throw new AppError(403, "Forbidden");
+        }
         const user = await usersCollection.findOne({ email });
         res.json(user);
       }),
     );
+
     // post user
     app.post(
       "/users",
+      auth(),
       catchAsync(async (req, res) => {
-        const user = req.body;
+        const body = sanitizeBody(req.body);
+        if (body.email !== undefined) {
+          const email = requireString(body.email, "email");
+          if (email !== req.user.email) {
+            throw new AppError(403, "Forbidden");
+          }
+        }
+        const { role: _role, _id: _id, ...safeBody } = body;
         const result = await usersCollection.insertOne({
-          ...user,
+          ...safeBody,
+          email: req.user.email,
           role: "user",
         });
         res.json(result);
@@ -67,23 +86,27 @@ async function run() {
     // update user
     app.put(
       "/users",
+      auth(),
       catchAsync(async (req, res) => {
-        const user = req.body;
-        const getUser = await usersCollection.findOne({ email: user.email });
-        let result;
-        if (getUser && getUser.role) {
-          result = await usersCollection.updateOne(
-            { email: user.email },
-            { $set: user },
-            { upsert: true },
-          );
-        } else {
-          result = await usersCollection.updateOne(
-            { email: user.email },
-            { $set: { ...user, role: "user" } },
-            { upsert: true },
-          );
+        const body = sanitizeBody(req.body);
+        if (body.email !== undefined) {
+          const email = requireString(body.email, "email");
+          if (email !== req.user.email) {
+            throw new AppError(403, "Forbidden");
+          }
         }
+        const { role: _role, _id: _id, ...safeBody } = body;
+        const safeUser = { ...safeBody, email: req.user.email };
+        const getUser = await usersCollection.findOne({
+          email: req.user.email,
+        });
+        const updateFields =
+          getUser && getUser.role ? safeUser : { ...safeUser, role: "user" };
+        const result = await usersCollection.updateOne(
+          { email: req.user.email },
+          { $set: updateFields },
+          { upsert: true },
+        );
         res.json(result);
       }),
     );
@@ -91,9 +114,11 @@ async function run() {
     // update user to admin
     app.put(
       "/users/admin",
+      auth("admin"),
       catchAsync(async (req, res) => {
-        const user = req.body;
-        const filter = { email: user.email };
+        const body = sanitizeBody(req.body);
+        const email = requireString(body.email, "email");
+        const filter = { email };
         const updateDoc = { $set: { role: "admin" } };
         const result = await usersCollection.updateOne(filter, updateDoc);
         res.json(result);
@@ -103,6 +128,7 @@ async function run() {
     // get all users
     app.get(
       "/users",
+      auth("admin"),
       catchAsync(async (req, res) => {
         const result = await usersCollection.find({}).toArray();
         res.json(result);
@@ -110,12 +136,27 @@ async function run() {
     );
 
     // worker methods
-    // add worker
+    // add worker (admin) or submit pending to-let listing (user)
     app.post(
       "/workers",
+      auth("admin", "user"),
       catchAsync(async (req, res) => {
-        const worker = req.body;
-        const result = await workersCollection.insertOne(worker);
+        const body = sanitizeBody(req.body);
+        const { _id: _id, ...safeBody } = body;
+        if (req.user.role === "admin") {
+          const result = await workersCollection.insertOne(safeBody);
+          res.json(result);
+          return;
+        }
+        if (safeBody.category !== "toLet") {
+          throw new AppError(403, "Forbidden");
+        }
+        const result = await workersCollection.insertOne({
+          ...safeBody,
+          category: "toLet",
+          email: req.user.email,
+          applicationStatus: "Pending",
+        });
         res.json(result);
       }),
     );
@@ -124,8 +165,13 @@ async function run() {
     app.get(
       "/worker/:id",
       catchAsync(async (req, res) => {
+        const id = useMongoId(req.params.id);
         const result = await workersCollection.findOne({
-          _id: useMongoId(req.params.id as string),
+          _id: id,
+          $or: [
+            { category: { $ne: "toLet" } },
+            { applicationStatus: "Approved" },
+          ],
         });
         res.json(result);
       }),
@@ -135,45 +181,39 @@ async function run() {
     app.get(
       "/workers",
       catchAsync(async (req, res) => {
+        const role = optionalString(req.query.role, "role");
+        const filter = optionalString(req.query.filter, "filter");
         let result;
-        if (req.query.role === "undefined" && req.query.filter === "") {
+        if ((role === "undefined" || role === undefined) && !filter) {
           result = await workersCollection
             .find({ category: { $ne: "toLet" } })
             .toArray();
-        } else if (req.query.role === "undefined" && req.query.filter) {
+        } else if ((role === "undefined" || role === undefined) && filter) {
           result = await workersCollection
             .find({
               $and: [
                 { category: { $ne: "toLet" } },
                 {
-                  $or: [
-                    { skill: req.query.filter },
-                    { workingStatus: req.query.filter },
-                  ],
+                  $or: [{ skill: filter }, { workingStatus: filter }],
                 },
               ],
             })
             .toArray();
-        } else if (req.query.role === "toLet") {
+        } else if (role === "toLet") {
           result = await workersCollection
             .find({
               $and: [{ applicationStatus: "Approved" }, { category: "toLet" }],
             })
             .toArray();
-        } else if (req.query.role !== "toLet" && req.query.filter === "") {
-          result = await workersCollection
-            .find({ category: req.query.role })
-            .toArray();
+        } else if (role !== "toLet" && !filter) {
+          result = await workersCollection.find({ category: role }).toArray();
         } else {
           result = await workersCollection
             .find({
               $and: [
-                { category: req.query.role },
+                { category: role },
                 {
-                  $or: [
-                    { skill: req.query.filter },
-                    { workingStatus: req.query.filter },
-                  ],
+                  $or: [{ skill: filter }, { workingStatus: filter }],
                 },
               ],
             })
@@ -186,9 +226,11 @@ async function run() {
     // get workers for admins
     app.get(
       "/workers/:role",
+      auth("admin"),
       catchAsync(async (req, res) => {
+        const role = requireString(req.params.role, "role");
         const result = await workersCollection
-          .find({ category: req.params.role })
+          .find({ category: role })
           .toArray();
         res.json(result);
       }),
@@ -197,13 +239,11 @@ async function run() {
     // delete worker
     app.delete(
       "/workers",
+      auth("admin"),
       catchAsync(async (req, res) => {
-        const result = await workersCollection.deleteOne({
-          email: req.query.email,
-        });
-        const result2 = await usersCollection.deleteOne({
-          email: req.query.email,
-        });
+        const email = requireString(req.query.email, "email");
+        const result = await workersCollection.deleteOne({ email });
+        await usersCollection.deleteOne({ email });
         res.json({ ...result });
       }),
     );
@@ -211,26 +251,63 @@ async function run() {
     // working status
     app.put(
       "/workingStatus",
+      auth(),
       catchAsync(async (req, res) => {
-        const { email, status, id } = req.body;
-        let result1;
-        if (
+        const body = sanitizeBody(req.body);
+        const status = requireString(body.status, "status");
+        const email = optionalString(body.email, "email");
+        const id = body.id !== undefined ? useMongoId(body.id) : undefined;
+        const workerStatus =
           status === "Working" ||
           status === "Not Working" ||
           status === "Busy"
+            ? "Busy"
+            : "Free";
+
+        if (req.user.role === "admin") {
+          if (!email && !id) {
+            throw new AppError(400, "Missing email or id");
+          }
+          if (email) {
+            await workersCollection.updateOne(
+              { email },
+              { $set: { workingStatus: workerStatus } },
+            );
+          }
+          if (id) {
+            await hiredCollection.updateOne(
+              { _id: id },
+              { $set: { workingStatus: status } },
+            );
+          }
+          res.json({ message: "Updated" });
+          return;
+        }
+
+        if (!id) {
+          throw new AppError(400, "Invalid id");
+        }
+        const hiredDoc = await hiredCollection.findOne({ _id: id });
+        if (!hiredDoc) {
+          throw new AppError(404, "Booking not found");
+        }
+        if (
+          req.user.email !== hiredDoc.workerEmail &&
+          req.user.email !== hiredDoc.customerEmail
         ) {
-          result1 = await workersCollection.updateOne(
-            { email },
-            { $set: { workingStatus: "Busy" } },
-          );
-        } else {
-          result1 = await workersCollection.updateOne(
-            { email },
-            { $set: { workingStatus: "Free" } },
+          throw new AppError(403, "Forbidden");
+        }
+        if (email !== undefined && email !== hiredDoc.workerEmail) {
+          throw new AppError(403, "Forbidden");
+        }
+        if (typeof hiredDoc.workerEmail === "string") {
+          await workersCollection.updateOne(
+            { email: hiredDoc.workerEmail },
+            { $set: { workingStatus: workerStatus } },
           );
         }
-        const result2 = await hiredCollection.updateOne(
-          { _id: useMongoId(id) },
+        await hiredCollection.updateOne(
+          { _id: id },
           { $set: { workingStatus: status } },
         );
         res.json({ message: "Updated" });
@@ -240,6 +317,7 @@ async function run() {
     // all workers
     app.get(
       "/allWorkers",
+      auth("admin"),
       catchAsync(async (req, res) => {
         const result = await workersCollection.find({}).toArray();
         res.json(result);
@@ -250,24 +328,22 @@ async function run() {
     // save service
     app.post(
       "/services",
+      auth("admin"),
       catchAsync(async (req, res) => {
-        const service = req.body;
-        const result = await servicesCollection.insertOne(service);
+        const body = sanitizeBody(req.body);
+        const { _id: _id, ...safeBody } = body;
+        const result = await servicesCollection.insertOne(safeBody);
         res.json(result);
       }),
     );
 
-    // get electrician services
-    /*
-    1. electricianServices
-    2. plumberServices
-    3. chefServices
-     */
+    // get services by category
     app.get(
       "/services/:service",
       catchAsync(async (req, res) => {
+        const service = requireString(req.params.service, "service");
         const result = await servicesCollection
-          .find({ category: req.params.service })
+          .find({ category: service })
           .toArray();
         res.json(result);
       }),
@@ -276,11 +352,11 @@ async function run() {
     // delete service
     app.delete(
       "/services",
+      auth("admin"),
       catchAsync(async (req, res) => {
-        const id = req.query.id;
-        if (!id || typeof id !== "string") throw new Error("id not found!");
+        const id = useMongoId(req.query.id);
         const result = await servicesCollection.deleteOne({
-          _id: useMongoId(id),
+          _id: id,
         });
         res.json(result);
       }),
@@ -289,9 +365,16 @@ async function run() {
     // hire route
     app.post(
       "/hired",
+      auth(),
       catchAsync(async (req, res) => {
-        const hired = req.body;
-        const result = await hiredCollection.insertOne(hired);
+        const body = sanitizeBody(req.body);
+        const { _id: _id, ...safeBody } = body;
+        const result = await hiredCollection.insertOne({
+          ...safeBody,
+          customerEmail: req.user.email,
+          workingStatus: "Pending",
+          workingProgress: "0%",
+        });
         res.json(result);
       }),
     );
@@ -299,9 +382,14 @@ async function run() {
     // get booked workers for customers
     app.get(
       "/hired",
+      auth(),
       catchAsync(async (req, res) => {
+        const email = requireString(req.query.email, "email");
+        if (req.user.email !== email && req.user.role !== "admin") {
+          throw new AppError(403, "Forbidden");
+        }
         const result = await hiredCollection
-          .find({ customerEmail: req.query.email })
+          .find({ customerEmail: email })
           .toArray();
         res.json(result);
       }),
@@ -310,6 +398,7 @@ async function run() {
     // get all hired workers
     app.get(
       "/allHiredWorkers",
+      auth("admin"),
       catchAsync(async (req, res) => {
         const result = await hiredCollection.find({}).toArray();
         res.json(result);
@@ -319,9 +408,15 @@ async function run() {
     // save job application
     app.post(
       "/apply",
+      auth(),
       catchAsync(async (req, res) => {
-        const application = req.body;
-        const result = await jobApplicationsCollection.insertOne(application);
+        const body = sanitizeBody(req.body);
+        const { _id: _id, ...safeBody } = body;
+        const result = await jobApplicationsCollection.insertOne({
+          ...safeBody,
+          email: req.user.email,
+          applicationStatus: "applied",
+        });
         res.json(result);
       }),
     );
@@ -329,6 +424,7 @@ async function run() {
     // job applications
     app.get(
       "/applications",
+      auth("admin"),
       catchAsync(async (req, res) => {
         const applications = await jobApplicationsCollection
           .find({ applicationStatus: "applied" })
@@ -340,32 +436,25 @@ async function run() {
     // update application status
     app.put(
       "/application",
+      auth("admin"),
       catchAsync(async (req, res) => {
-        const worker = req.body;
-        const {
-          name,
-          email,
-          phone,
-          location,
-          experience,
-          skill,
-          category,
-          src,
-          workingStatus,
-        } = worker;
+        const body = sanitizeBody(req.body);
+        const email = requireString(body.email, "email");
+        const { name, phone, location, experience, skill, category, src } =
+          body;
         const result1 = await jobApplicationsCollection.updateOne(
-          { email: worker.email },
+          { email },
           { $set: { applicationStatus: "approved" } },
         );
         let result2;
         let result3;
         if (result1.modifiedCount > 0) {
           result2 = await usersCollection.updateOne(
-            { email: worker.email },
+            { email },
             { $set: { role: "worker" } },
           );
           result3 = await workersCollection.updateOne(
-            { email: worker.email },
+            { email },
             {
               $set: {
                 name,
@@ -389,8 +478,9 @@ async function run() {
     // delete application
     app.delete(
       "/application",
+      auth("admin"),
       catchAsync(async (req, res) => {
-        const email = req.query.email;
+        const email = requireString(req.query.email, "email");
         const result1 = await jobApplicationsCollection.deleteOne({ email });
         res.json({ ...result1 });
       }),
@@ -400,9 +490,23 @@ async function run() {
     // handle complete work
     app.put(
       "/complete",
+      auth(),
       catchAsync(async (req, res) => {
+        const body = sanitizeBody(req.body);
+        const id = useMongoId(body.id);
+        const hiredDoc = await hiredCollection.findOne({ _id: id });
+        if (!hiredDoc) {
+          throw new AppError(404, "Booking not found");
+        }
+        if (
+          req.user.role !== "admin" &&
+          req.user.email !== hiredDoc.workerEmail &&
+          req.user.email !== hiredDoc.customerEmail
+        ) {
+          throw new AppError(403, "Forbidden");
+        }
         const result = await hiredCollection.updateOne(
-          { _id: useMongoId(req.body.id) },
+          { _id: id },
           { $set: { workingProgress: "100%" } },
         );
         res.json(result);
@@ -414,14 +518,14 @@ async function run() {
       "/work",
       auth(),
       catchAsync(async (req, res) => {
-        if (req.user.email === req.query.email) {
-          const result = await hiredCollection
-            .find({ workerEmail: req.query.email })
-            .toArray();
-          res.json(result);
-        } else {
-          res.json({ message: "user not authorized" });
+        const email = requireString(req.query.email, "email");
+        if (req.user.email !== email && req.user.role !== "admin") {
+          throw new AppError(403, "Forbidden");
         }
+        const result = await hiredCollection
+          .find({ workerEmail: email })
+          .toArray();
+        res.json(result);
       }),
     );
 
@@ -429,8 +533,9 @@ async function run() {
     // get all tolets
     app.get(
       "/allToLets",
+      auth("admin"),
       catchAsync(async (req, res) => {
-        let result = await workersCollection
+        const result = await workersCollection
           .find({ category: "toLet" })
           .toArray();
         res.json(result);
@@ -440,11 +545,22 @@ async function run() {
     // delete a tolet
     app.delete(
       "/toLet/delete",
+      auth(),
       catchAsync(async (req, res) => {
-        const id = req.query.id;
-        if (!id || typeof id !== "string") throw new Error("id not found");
+        const id = useMongoId(req.query.id);
+        const doc = await workersCollection.findOne({
+          _id: id,
+          category: "toLet",
+        });
+        if (!doc) {
+          throw new AppError(404, "To-Let not found");
+        }
+        if (req.user.role !== "admin" && doc.email !== req.user.email) {
+          throw new AppError(403, "Forbidden");
+        }
         const result = await workersCollection.deleteOne({
-          _id: useMongoId(id),
+          _id: id,
+          category: "toLet",
         });
         res.json(result);
       }),
@@ -453,9 +569,14 @@ async function run() {
     // get tolets for customers & admin
     app.get(
       "/toLets",
+      auth(),
       catchAsync(async (req, res) => {
+        const status = optionalString(req.query.status, "status");
         let result;
-        if (req.query.status === "Pending") {
+        if (status === "Pending") {
+          if (req.user.role !== "admin") {
+            throw new AppError(403, "Forbidden");
+          }
           result = await workersCollection
             .find({
               $and: [
@@ -470,8 +591,12 @@ async function run() {
             })
             .toArray();
         } else {
+          const email = requireString(req.query.email, "email");
+          if (req.user.email !== email && req.user.role !== "admin") {
+            throw new AppError(403, "Forbidden");
+          }
           result = await workersCollection
-            .find({ $and: [{ email: req.query.email }, { category: "toLet" }] })
+            .find({ $and: [{ email }, { category: "toLet" }] })
             .toArray();
         }
         res.json(result);
@@ -481,9 +606,12 @@ async function run() {
     // approve toLet applications
     app.put(
       "/toLet",
+      auth("admin"),
       catchAsync(async (req, res) => {
+        const body = sanitizeBody(req.body);
+        const id = useMongoId(body.id);
         const result = await workersCollection.updateOne(
-          { _id: useMongoId(req.body.id) },
+          { _id: id, category: "toLet" },
           { $set: { applicationStatus: "Approved" } },
         );
         res.json(result);
@@ -493,9 +621,13 @@ async function run() {
     // delete toLet Application
     app.delete(
       "/toLet",
+      auth("admin"),
       catchAsync(async (req, res) => {
+        const body = sanitizeBody(req.body);
+        const id = useMongoId(body.id);
         const result = await workersCollection.deleteOne({
-          _id: useMongoId(req.body.id),
+          _id: id,
+          category: "toLet",
         });
         res.json(result);
       }),
@@ -505,6 +637,7 @@ async function run() {
     // get all message for admins
     app.get(
       "/messages",
+      auth("admin"),
       catchAsync(async (req, res) => {
         const result = await messagesCollection.find({}).toArray();
         res.json(result);
@@ -514,8 +647,11 @@ async function run() {
     // save message
     app.post(
       "/messages",
+      auth("user"),
       catchAsync(async (req, res) => {
-        const result = await messagesCollection.insertOne(req.body);
+        const body = sanitizeBody(req.body);
+        const { _id: _id, ...safeBody } = body;
+        const result = await messagesCollection.insertOne(safeBody);
         res.json(result);
       }),
     );
@@ -524,14 +660,32 @@ async function run() {
       res.send("Welcome to Urban services server");
     });
 
+    app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({
+          message: err.message,
+        });
+        return;
+      }
+      if (
+        err &&
+        typeof err === "object" &&
+        "status" in err &&
+        typeof (err as { status: unknown }).status === "number" &&
+        (err as { status: number }).status === 400
+      ) {
+        res.status(400).json({
+          message: "Bad Request",
+        });
+        return;
+      }
+      res.status(500).json({
+        message: "Internal Server Error",
+      });
+    });
+
     app.listen(port, () => {
       console.log("port running at localhost:", port);
-    });
-    app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-      res.status(500).json({
-        err,
-        message: "Unauthorized",
-      });
     });
   }
 }
