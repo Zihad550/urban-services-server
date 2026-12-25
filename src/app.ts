@@ -2,7 +2,7 @@ import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import { MongoClient } from "mongodb";
 import fileUpload from "express-fileupload";
-import admin, { ServiceAccount } from "firebase-admin";
+import { cert, initializeApp, ServiceAccount } from "firebase-admin/app";
 // import serviceAccount from "../service-account.json";
 import config from "./app/config";
 import auth from "./app/middlewares/auth";
@@ -14,8 +14,8 @@ const app = express();
 const port = config.port || 8000;
 
 //  firebase admin initialization
-admin.initializeApp({
-  credential: admin.credential.cert(
+initializeApp({
+  credential: cert(
     JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT as string) as ServiceAccount,
   ),
 });
@@ -125,7 +125,7 @@ async function run() {
       "/worker/:id",
       catchAsync(async (req, res) => {
         const result = await workersCollection.findOne({
-          _id: useMongoId(req.params.id),
+          _id: useMongoId(req.params.id as string),
         });
         res.json(result);
       }),
